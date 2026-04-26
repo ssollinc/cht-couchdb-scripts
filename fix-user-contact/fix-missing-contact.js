@@ -9,8 +9,9 @@ const path = require('path');
 // ---------------------------------------------------------------------------
 
 const HELP = `
-fix-missing-contact.js — repair YHA Area / user-settings / user docs whose
-contact_id was set to the YHA creator's person uuid instead of the YHA's _id.
+fix-missing-contact.js — repair Area / user-settings / user docs whose
+contact_id was set to the leaf-contact creator's person uuid instead of
+the leaf contact's _id.
 
 USAGE
   node fix-missing-contact.js [options]
@@ -26,8 +27,25 @@ CONNECTION
   --medic-db <name>      medic database name           (default: medic)
   --users-db <name>      users database name           (default: _users)
 
+HIERARCHY
+  --leaf-contact-type <id>   contact_type of the leaf contact
+                             (e.g. yha, chw, nurse). Required for
+                             dry-run and --apply.
+  --area-contact-type <id>   contact_type of the immediate parent area
+                             (e.g. health_center, clinic). Required for
+                             dry-run and --apply.
+  --username-rule <preset>   how to derive the user-settings name from
+                             the leaf doc when other matchers fail.
+                             Default: first_two_lower
+                             Presets:
+                               first_two_lower   first two name tokens, joined with _, lowercased
+                               first_last_lower  first and last name tokens, joined with _, lowercased
+                               full_lower        whole name, whitespace→_, lowercased
+                               name_field        leaf.username if present, else first_two_lower
+
 SCOPE
-  --yha <id>             process only this single YHA _id (skips Mango scan)
+  --leaf-id <id>         process only this single leaf doc (skips Mango scan)
+  --yha <id>             deprecated alias for --leaf-id
   --page-size <n>        Mango page size                (default: 200)
 
 CACHE
@@ -40,32 +58,40 @@ CACHE
   -h, --help             print this help
 
 CACHE LAYOUT
-  Each cache record is a folder named after the YHA's _id (not the YHA Area
-  _id), so multiple YHAs sharing one area each get their own slot. Older
-  caches keyed by yha_area._id are auto-migrated on startup.
+  Each cache record is a folder named after the leaf's _id, so multiple
+  leaves sharing one area each get their own slot. On startup, older
+  caches keyed by area._id (or with yha-named files) are auto-migrated
+  to the current layout.
 
-MULTI-YHA AREAS
-  Bulk mode handles areas with multiple YHAs by mapping each YHA to its
-  user-settings via three rules in priority order:
-    1. user-settings.contact_id == yha._id          (already correct)
-    2. user-settings.contact_id == yha.meta.created_by_person_uuid
-                                                    (single-YHA areas only)
-    3. user-settings.name == formatName(yha.name)   (any case)
-  When 0 or >1 user-settings match a given YHA (e.g. the YHA was renamed
-  after the user account was created), the YHA is recorded in
-  <cache-dir>/manual-followup.json for human triage and skipped for this
-  run.
+MULTI-LEAF AREAS
+  Bulk mode handles areas with multiple leaves by mapping each leaf to
+  its user-settings via three rules in priority order:
+    1. user-settings.contact_id == leaf._id         (already correct)
+    2. user-settings.contact_id == leaf.meta.created_by_person_uuid
+                                                    (single-leaf areas only)
+    3. user-settings.name == deriveUsername(leaf, --username-rule)
+  When 0 or >1 user-settings match a given leaf (e.g. the leaf was
+  renamed after the user account was created), the leaf is recorded
+  in <cache-dir>/manual-followup.json for human triage and skipped
+  for this run.
 
-  yha_area.contact._id can only point to one YHA, so for multi-YHA areas
-  each YHA's fix overwrites area.contact._id in sequence — whichever is
-  applied last wins for the area pointer. The per-YHA user-settings and
-  user fixes are independent and all stick.
+  area.contact._id can only point to one leaf, so for multi-leaf areas
+  each leaf's fix overwrites area.contact._id in sequence — whichever
+  is applied last wins for the area pointer. The per-leaf user-settings
+  and user fixes are independent and all stick.
 
 EXIT CODES
   0  success (nothing to do, or all planned work completed)
   1  one or more errors (see summary)
   2  bad CLI usage
 `;
+
+const VALID_USERNAME_RULES = new Set([
+  'first_two_lower',
+  'first_last_lower',
+  'full_lower',
+  'name_field',
+]);
 
 function parseArgs(argv) {
   const args = {
@@ -76,7 +102,10 @@ function parseArgs(argv) {
     couchUrl: process.env.COUCH_URL || null,
     medicDb: 'medic',
     usersDb: '_users',
-    yha: null,
+    leafId: null,
+    leafContactType: null,
+    areaContactType: null,
+    usernameRule: 'first_two_lower',
     pageSize: 200,
     cacheDir: null,
   };
@@ -95,8 +124,15 @@ function parseArgs(argv) {
       case '--couch-url': args.couchUrl = it.next().value; break;
       case '--medic-db': args.medicDb = it.next().value; break;
       case '--users-db': args.usersDb = it.next().value; break;
+      case '--leaf-id': args.leafId = it.next().value; break;
+      case '--leaf-contact-type': args.leafContactType = it.next().value; break;
+      case '--area-contact-type': args.areaContactType = it.next().value; break;
+      case '--username-rule': args.usernameRule = it.next().value; break;
       case '--yha':
-      case '--yha-id': args.yha = it.next().value; break;
+      case '--yha-id':
+        process.stderr.write('warning: --yha is deprecated; use --leaf-id\n');
+        args.leafId = it.next().value;
+        break;
       case '--page-size': args.pageSize = parseInt(it.next().value, 10); break;
       case '--cache-dir': args.cacheDir = it.next().value; break;
       default:
@@ -108,9 +144,30 @@ function parseArgs(argv) {
     process.stderr.write('--apply and --status are mutually exclusive\n');
     process.exit(2);
   }
+  if (!VALID_USERNAME_RULES.has(args.usernameRule)) {
+    process.stderr.write(
+      `unknown --username-rule: ${args.usernameRule}\n` +
+      `valid presets: ${[...VALID_USERNAME_RULES].join(', ')}\n`
+    );
+    process.exit(2);
+  }
+  // --status only reads the cache; type flags aren't needed there.
+  if (!args.status) {
+    if (!args.leafContactType) {
+      process.stderr.write('--leaf-contact-type is required for dry-run and --apply\n');
+      process.exit(2);
+    }
+    if (!args.areaContactType) {
+      process.stderr.write('--area-contact-type is required for dry-run and --apply\n');
+      process.exit(2);
+    }
+  }
   if (!args.cacheDir) {
     args.cacheDir = path.join(__dirname, 'missing-contact-cache');
   }
+  // Back-compat alias: downstream code paths still consult args.yha until
+  // their renames land in subsequent commits. Removed once those land.
+  args.yha = args.leafId;
   return args;
 }
 
@@ -219,16 +276,23 @@ function formatName(input) {
 // dry-run detection
 // ---------------------------------------------------------------------------
 
-function detectDiscrepancy(yha, area) {
-  const c = area.contact || {};
-  const cp = c.parent || {};
-  const cpp = cp.parent || {};
-  const yp = yha.parent || {};
-  const ypp = yp.parent || {};
+// Walk the leaf's parent chain and the area.contact parent chain in lockstep,
+// recording the path-style label for any level where _id diverges. Works for
+// any hierarchy depth: stops when both chains end. If one chain is shorter,
+// the missing side compares undefined to a real _id and the level is flagged.
+function detectDiscrepancy(leaf, area) {
   const issues = [];
-  if (c._id !== yha._id) issues.push('contact._id');
-  if (cp._id !== yp._id) issues.push('contact.parent._id');
-  if (cpp._id !== ypp._id) issues.push('contact.parent.parent._id');
+  let leafNode = leaf;
+  let areaNode = area.contact;
+  let label = 'contact';
+  while (leafNode || areaNode) {
+    const leafId = leafNode && leafNode._id;
+    const areaId = areaNode && areaNode._id;
+    if (leafId !== areaId) issues.push(`${label}._id`);
+    leafNode = leafNode && leafNode.parent;
+    areaNode = areaNode && areaNode.parent;
+    label = `${label}.parent`;
+  }
   return issues;
 }
 
