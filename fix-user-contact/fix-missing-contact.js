@@ -369,13 +369,13 @@ async function* iterateAllLeaves(couch, medicDb, pageSize, leafContactType) {
 }
 
 // ---------------------------------------------------------------------------
-// cache layout — folder key is now yha._id (was yha_area._id pre-migration)
+// cache layout — folder key is the leaf's _id (older layouts auto-migrate)
 // ---------------------------------------------------------------------------
 
 const CACHE_FILES = {
-  yha: 'yha.json',
-  areaBefore: 'yha_area.before.json',
-  areaAfter: 'yha_area.after.json',
+  leaf: 'leaf.json',
+  areaBefore: 'area.before.json',
+  areaAfter: 'area.after.json',
   usBefore: 'user-settings.before.json',
   usAfter: 'user-settings.after.json',
   userBefore: 'user.before.json',
@@ -383,6 +383,14 @@ const CACHE_FILES = {
   summary: 'summary.json',
   status: 'status.json',
 };
+
+// Files in older yha-named caches that are renamed to the entries above on
+// startup. Driven by migrateCacheLayout below.
+const LEGACY_FILE_RENAMES = [
+  ['yha.json', 'leaf.json'],
+  ['yha_area.before.json', 'area.before.json'],
+  ['yha_area.after.json', 'area.after.json'],
+];
 
 function recordDir(cacheDir, key) {
   return path.join(cacheDir, key);
@@ -394,7 +402,7 @@ function recordExists(cacheDir, key) {
 function writeRecord(cacheDir, key, payload) {
   const dir = recordDir(cacheDir, key);
   ensureDir(dir);
-  writeJson(path.join(dir, CACHE_FILES.yha), payload.yha);
+  writeJson(path.join(dir, CACHE_FILES.leaf), payload.leaf);
   writeJson(path.join(dir, CACHE_FILES.areaBefore), payload.areaBefore);
   writeJson(path.join(dir, CACHE_FILES.areaAfter), payload.areaAfter);
   if (payload.usBefore) writeJson(path.join(dir, CACHE_FILES.usBefore), payload.usBefore);
@@ -407,15 +415,22 @@ function writeRecord(cacheDir, key, payload) {
 
 function readRecord(cacheDir, key) {
   const dir = recordDir(cacheDir, key);
-  const optional = (name) => {
-    const p = path.join(dir, name);
+  // Belt-and-suspenders: migrateCacheLayout renames legacy files on startup,
+  // but if a record was written by an older script and no migration ran yet,
+  // fall back to the legacy filename.
+  const optional = (name, legacyName) => {
+    let p = path.join(dir, name);
+    if (!fs.existsSync(p) && legacyName) {
+      const legacyP = path.join(dir, legacyName);
+      if (fs.existsSync(legacyP)) p = legacyP;
+    }
     return fs.existsSync(p) ? readJson(p) : null;
   };
   return {
     dir,
-    yha: optional(CACHE_FILES.yha),
-    areaBefore: optional(CACHE_FILES.areaBefore),
-    areaAfter: optional(CACHE_FILES.areaAfter),
+    leaf: optional(CACHE_FILES.leaf, 'yha.json'),
+    areaBefore: optional(CACHE_FILES.areaBefore, 'yha_area.before.json'),
+    areaAfter: optional(CACHE_FILES.areaAfter, 'yha_area.after.json'),
     usBefore: optional(CACHE_FILES.usBefore),
     usAfter: optional(CACHE_FILES.usAfter),
     userBefore: optional(CACHE_FILES.userBefore),
@@ -433,8 +448,8 @@ function newStatusEntry() {
   return { state: 'pending', applied_rev: null, applied_at: null };
 }
 
-// Manual-followup triage file lives at the cache-dir root, not per-YHA, so the
-// operator has a single place to scan for cases that need human attention.
+// Manual-followup triage file lives at the cache-dir root, not per-leaf, so
+// the operator has a single place to scan for cases that need human attention.
 const MANUAL_FOLLOWUP_FILE = 'manual-followup.json';
 
 function manualFollowupPath(cacheDir) {
@@ -455,39 +470,127 @@ function readManualFollowup(cacheDir) {
 function upsertManualFollowup(cacheDir, entry) {
   ensureDir(cacheDir);
   const arr = readManualFollowup(cacheDir);
-  const idx = arr.findIndex(e => e.yha_id === entry.yha_id);
+  const targetId = entry.leaf_id || entry.yha_id;
+  const idx = arr.findIndex(e => (e.leaf_id || e.yha_id) === targetId);
   if (idx >= 0) arr[idx] = entry;
   else arr.push(entry);
   writeJson(manualFollowupPath(cacheDir), arr);
 }
 
-// One-shot migration: rename folders that are still keyed by yha_area._id
-// to be keyed by yha._id. Idempotent and safe to re-run.
+// Idempotent multi-pass migration. Safe to run on every invocation.
+//
+//   Pass 1: rename folders keyed by area._id to leaf._id (legacy layout).
+//   Pass 2: per-folder, rename yha-named files to leaf/area names and
+//           rewrite summary.{yha_id,yha_area_id} to {leaf_id,area_id}.
+//   Pass 3: rewrite manual-followup.json entry keys.
+//
+// The status.json key (yha_area → area) is migrated in a later commit
+// alongside the apply-mode read change so the script never has a window
+// where the on-disk key and the reader disagree.
 function migrateCacheLayout(cacheDir, log) {
   if (!fs.existsSync(cacheDir)) return { migrated: 0, skipped: 0 };
-  const entries = fs.readdirSync(cacheDir, { withFileTypes: true })
+
+  // Pass 1: folder rename. Reads legacy summary keys intentionally because
+  // it runs before the key migration in pass 2.
+  const initial = fs.readdirSync(cacheDir, { withFileTypes: true })
     .filter(e => e.isDirectory())
     .map(e => e.name);
   let migrated = 0;
   let skipped = 0;
-  for (const name of entries) {
+  for (const name of initial) {
     const summaryPath = path.join(cacheDir, name, CACHE_FILES.summary);
     if (!fs.existsSync(summaryPath)) continue;
     let summary;
     try { summary = readJson(summaryPath); } catch (_) { continue; }
-    if (!summary.yha_id) continue;
-    if (name === summary.yha_id) continue; // already yha-keyed
-    if (name !== summary.yha_area_id) continue; // unrecognized layout, leave alone
-    const target = path.join(cacheDir, summary.yha_id);
+    const summaryLeafId = summary.leaf_id || summary.yha_id;
+    const summaryAreaId = summary.area_id || summary.yha_area_id;
+    if (!summaryLeafId) continue;
+    if (name === summaryLeafId) continue; // already leaf-keyed
+    if (name !== summaryAreaId) continue; // unrecognized layout, leave alone
+    const target = path.join(cacheDir, summaryLeafId);
     if (fs.existsSync(target)) {
-      log('migrate-skip', { from: name, to: summary.yha_id, reason: 'target already exists' });
+      log('migrate-skip', { from: name, to: summaryLeafId, reason: 'target already exists' });
       skipped++;
       continue;
     }
     fs.renameSync(path.join(cacheDir, name), target);
-    log('migrate', { from: name, to: summary.yha_id });
+    log('migrate', { from: name, to: summaryLeafId });
     migrated++;
   }
+
+  // Pass 2: per-folder file/key rename.
+  const folderNames = fs.readdirSync(cacheDir, { withFileTypes: true })
+    .filter(e => e.isDirectory())
+    .map(e => e.name);
+  for (const name of folderNames) {
+    const folder = path.join(cacheDir, name);
+    const renamedFiles = [];
+    for (const [oldFile, newFile] of LEGACY_FILE_RENAMES) {
+      const oldPath = path.join(folder, oldFile);
+      const newPath = path.join(folder, newFile);
+      if (fs.existsSync(oldPath) && !fs.existsSync(newPath)) {
+        fs.renameSync(oldPath, newPath);
+        renamedFiles.push(newFile);
+      }
+    }
+
+    let summaryMutated = false;
+    const summaryPath = path.join(folder, CACHE_FILES.summary);
+    if (fs.existsSync(summaryPath)) {
+      let summary;
+      try { summary = readJson(summaryPath); } catch (_) { summary = null; }
+      if (summary && typeof summary === 'object') {
+        if (summary.yha_id != null) {
+          if (summary.leaf_id == null) summary.leaf_id = summary.yha_id;
+          delete summary.yha_id;
+          summaryMutated = true;
+        }
+        if (summary.yha_area_id != null) {
+          if (summary.area_id == null) summary.area_id = summary.yha_area_id;
+          delete summary.yha_area_id;
+          summaryMutated = true;
+        }
+        if (summaryMutated) writeJson(summaryPath, summary);
+      }
+    }
+
+    if (renamedFiles.length || summaryMutated) {
+      log('migrate-files', { folder: name, renamed: renamedFiles, summary: summaryMutated });
+    }
+  }
+
+  // Pass 3: manual-followup.json entry-key rewrite.
+  const manualPath = manualFollowupPath(cacheDir);
+  if (fs.existsSync(manualPath)) {
+    let arr;
+    try { arr = readJson(manualPath); } catch (_) { arr = null; }
+    if (Array.isArray(arr)) {
+      let mutated = false;
+      for (const entry of arr) {
+        if (!entry || typeof entry !== 'object') continue;
+        if (entry.yha_id != null) {
+          if (entry.leaf_id == null) entry.leaf_id = entry.yha_id;
+          delete entry.yha_id;
+          mutated = true;
+        }
+        if (entry.yha_name != null) {
+          if (entry.leaf_name == null) entry.leaf_name = entry.yha_name;
+          delete entry.yha_name;
+          mutated = true;
+        }
+        if (entry.yha_area_id != null) {
+          if (entry.area_id == null) entry.area_id = entry.yha_area_id;
+          delete entry.yha_area_id;
+          mutated = true;
+        }
+      }
+      if (mutated) {
+        writeJson(manualPath, arr);
+        log('migrate-manual-followup', { entries: arr.length });
+      }
+    }
+  }
+
   return { migrated, skipped };
 }
 
@@ -652,7 +755,7 @@ async function planForLeaf(couch, args, leaf, knownSiblingCount, log) {
   };
 
   writeRecord(args.cacheDir, cacheKey, {
-    yha: leaf,
+    leaf,
     areaBefore: area,
     areaAfter,
     usBefore, usAfter,
@@ -694,7 +797,7 @@ async function applyRecord(couch, args, key, log) {
     log('error', { yha_id: key, msg: 'incomplete cache entry' });
     return { outcome: 'error' };
   }
-  const ctx = { yha_id: rec.summary.yha_id, area_id: rec.summary.yha_area_id };
+  const ctx = { leaf_id: rec.summary.leaf_id, area_id: rec.summary.area_id };
   const status = rec.status || {
     yha_area: newStatusEntry(),
     'user-settings': rec.usAfter ? newStatusEntry() : { state: 'skipped' },
@@ -785,7 +888,7 @@ function printStatusTable(cacheDir) {
       yha_area: (s.yha_area && s.yha_area.state) || '?',
       user_settings: (s['user-settings'] && s['user-settings'].state) || '?',
       user: (s.user && s.user.state) || '?',
-      area_id: rec.summary && rec.summary.yha_area_id || '?',
+      area_id: rec.summary && rec.summary.area_id || '?',
       user_id: rec.summary && rec.summary.user_id || '-',
     });
   }
