@@ -263,13 +263,37 @@ function ensureDir(dir) {
 
 function nowIso() { return new Date().toISOString(); }
 
-// Username derivation for matching user-settings to a YHA when the
-// contact_id-based match is unreliable (multi-YHA areas) or fails entirely
-// (renamed YHAs). Mirrors the rule used at user-provisioning time.
-function formatName(input) {
-  if (!input || typeof input !== 'string') return '';
-  const parts = input.trim().split(/\s+/).slice(0, 2);
-  return parts.join('_').toLowerCase();
+// Username derivation for matching user-settings to a leaf contact when the
+// contact_id-based match is unreliable (multi-leaf areas) or fails entirely
+// (renamed leaves). The rule is selectable to match different deployments'
+// user-provisioning conventions; default `first_two_lower` matches the
+// original CHT setup.
+function deriveUsername(leaf, rule) {
+  const name = (leaf && typeof leaf.name === 'string') ? leaf.name.trim() : '';
+  switch (rule) {
+    case 'first_two_lower': {
+      const parts = name.split(/\s+/).slice(0, 2);
+      return parts.join('_').toLowerCase();
+    }
+    case 'first_last_lower': {
+      const parts = name.split(/\s+/).filter(Boolean);
+      if (parts.length === 0) return '';
+      if (parts.length === 1) return parts[0].toLowerCase();
+      return `${parts[0]}_${parts[parts.length - 1]}`.toLowerCase();
+    }
+    case 'full_lower': {
+      return name.split(/\s+/).filter(Boolean).join('_').toLowerCase();
+    }
+    case 'name_field': {
+      if (leaf && typeof leaf.username === 'string' && leaf.username) {
+        return leaf.username;
+      }
+      const parts = name.split(/\s+/).slice(0, 2);
+      return parts.join('_').toLowerCase();
+    }
+    default:
+      throw new Error(`unknown --username-rule: ${rule}`);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -296,11 +320,11 @@ function detectDiscrepancy(leaf, area) {
   return issues;
 }
 
-function buildAreaAfter(yha, area) {
+function buildAreaAfter(leaf, area) {
   const after = JSON.parse(JSON.stringify(area));
   after.contact = {
-    _id: yha._id,
-    parent: JSON.parse(JSON.stringify(yha.parent || null)),
+    _id: leaf._id,
+    parent: JSON.parse(JSON.stringify(leaf.parent || null)),
   };
   return after;
 }
@@ -316,10 +340,10 @@ async function findUserSettings(couch, medicDb, areaId) {
   return res.docs || [];
 }
 
-async function findYhasAtArea(couch, medicDb, areaId) {
+async function findLeavesAtArea(couch, medicDb, areaId, leafContactType) {
   const res = await couch.find(medicDb, {
     selector: {
-      contact_type: 'yha',
+      contact_type: leafContactType,
       'parent._id': areaId,
     },
     limit: 50,
@@ -327,11 +351,11 @@ async function findYhasAtArea(couch, medicDb, areaId) {
   return res.docs || [];
 }
 
-async function* iterateAllYhas(couch, medicDb, pageSize) {
+async function* iterateAllLeaves(couch, medicDb, pageSize, leafContactType) {
   let bookmark = null;
   while (true) {
     const body = {
-      selector: { contact_type: 'yha' },
+      selector: { contact_type: leafContactType },
       limit: pageSize,
     };
     if (bookmark) body.bookmark = bookmark;
@@ -468,60 +492,64 @@ function migrateCacheLayout(cacheDir, log) {
 }
 
 // ---------------------------------------------------------------------------
-// dry-run for a single YHA
+// dry-run for a single leaf
 // ---------------------------------------------------------------------------
 
-async function planForYha(couch, args, yha, knownSiblingCount, log) {
-  if (!yha.parent || !yha.parent._id) {
-    log('skipped', { yha_id: yha._id, reason: 'yha has no parent._id' });
+async function planForLeaf(couch, args, leaf, knownSiblingCount, log) {
+  if (!leaf.parent || !leaf.parent._id) {
+    log('skipped', { leaf_id: leaf._id, reason: 'leaf has no parent._id' });
     return { outcome: 'skipped' };
   }
-  const areaId = yha.parent._id;
+  const areaId = leaf.parent._id;
   const area = await couch.tryGet(args.medicDb, areaId);
   if (!area) {
-    log('skipped', { yha_id: yha._id, area_id: areaId, reason: 'yha_area not found' });
+    log('skipped', { leaf_id: leaf._id, area_id: areaId, reason: 'area not found' });
     return { outcome: 'skipped' };
   }
-  if (area.type !== 'health_center') {
-    log('skipped', { yha_id: yha._id, area_id: areaId, reason: `parent type=${area.type}` });
+  if (area.contact_type !== args.areaContactType) {
+    log('skipped', {
+      leaf_id: leaf._id,
+      area_id: areaId,
+      reason: `parent contact_type=${area.contact_type} (expected ${args.areaContactType})`,
+    });
     return { outcome: 'skipped' };
   }
 
   // sibling count — needed both as a warning signal and as the gate for the
   // 'corrupt contact_id' matching rule below. Bulk mode pre-computes this;
-  // single-yha mode falls through and we look it up.
+  // single-leaf mode falls through and we look it up.
   let siblingCount = knownSiblingCount;
   let siblingIds = null;
   if (siblingCount === undefined) {
-    const siblings = await findYhasAtArea(couch, args.medicDb, areaId);
+    const siblings = await findLeavesAtArea(couch, args.medicDb, areaId, args.leafContactType);
     siblingCount = siblings.length;
     siblingIds = siblings.map(d => d._id);
   }
   if (siblingCount > 1) {
     log('warn', {
       area_id: areaId,
-      yha_id: yha._id,
-      msg: `area has ${siblingCount} YHAs — yha_area.contact._id will favor whichever YHA is applied last; per-YHA user-settings/user fixes are independent`,
+      leaf_id: leaf._id,
+      msg: `area has ${siblingCount} ${args.leafContactType} leaves — area.contact._id will favor whichever leaf is applied last; per-leaf user-settings/user fixes are independent`,
       ...(siblingIds ? { siblings: siblingIds } : {}),
     });
   }
 
-  const issues = detectDiscrepancy(yha, area);
+  const issues = detectDiscrepancy(leaf, area);
   if (issues.length === 0) {
-    log('already-correct', { yha_id: yha._id, area_id: areaId });
+    log('already-correct', { leaf_id: leaf._id, area_id: areaId });
     return { outcome: 'already-correct' };
   }
 
-  const areaAfter = buildAreaAfter(yha, area);
-  const fieldsChanged = ['yha_area.contact', ...issues];
+  const areaAfter = buildAreaAfter(leaf, area);
+  const fieldsChanged = ['area.contact', ...issues];
 
   // user-settings lookup: filter by facility_id, then narrow via three rules
-  // in priority order. In multi-YHA areas the corrupt rule is unsafe (the
-  // bad contact_id may actually belong to a sibling YHA's creator), so we
+  // in priority order. In multi-leaf areas the corrupt rule is unsafe (the
+  // bad contact_id may actually belong to a sibling leaf's creator), so we
   // gate it on siblingCount === 1.
-  //   1. exact:   contact_id === yha._id
-  //   2. corrupt: contact_id === yha.meta.created_by_person_uuid  (single-YHA only)
-  //   3. username: name === formatName(yha.name)                  (any case)
+  //   1. exact:   contact_id === leaf._id
+  //   2. corrupt: contact_id === leaf.meta.created_by_person_uuid  (single-leaf only)
+  //   3. username: name === deriveUsername(leaf, args.usernameRule) (any case)
   const usCandidates = await findUserSettings(couch, args.medicDb, areaId);
   let usBefore = null;
   let usAfter = null;
@@ -529,10 +557,10 @@ async function planForYha(couch, args, yha, knownSiblingCount, log) {
   let userAfter = null;
   let userSettingsId = null;
 
-  const expectedCorrupt = (yha.meta && yha.meta.created_by_person_uuid) || null;
-  const computedUsername = formatName(yha.name);
+  const expectedCorrupt = (leaf.meta && leaf.meta.created_by_person_uuid) || null;
+  const computedUsername = deriveUsername(leaf, args.usernameRule);
 
-  const ruleExact = usCandidates.filter(d => d.contact_id === yha._id);
+  const ruleExact = usCandidates.filter(d => d.contact_id === leaf._id);
   const ruleCorrupt = (siblingCount === 1 && expectedCorrupt)
     ? usCandidates.filter(d => d.contact_id === expectedCorrupt)
     : [];
@@ -553,12 +581,13 @@ async function planForYha(couch, args, yha, knownSiblingCount, log) {
       ? (usCandidates.length === 0
         ? 'no user-settings found for facility_id'
         : 'no user-settings matched by contact_id, creator uuid, or computed username (likely renamed)')
-      : `multiple user-settings (${matched.length}) match this YHA — manual review required`;
+      : `multiple user-settings (${matched.length}) match this leaf — manual review required`;
     const entry = {
-      yha_id: yha._id,
-      yha_name: yha.name || null,
+      leaf_id: leaf._id,
+      leaf_name: leaf.name || null,
+      leaf_contact_type: args.leafContactType,
       computed_username: computedUsername || null,
-      yha_area_id: areaId,
+      area_id: areaId,
       siblings_at_area: siblingCount,
       user_settings_candidates: usCandidates.map(d => ({
         _id: d._id,
@@ -570,40 +599,40 @@ async function planForYha(couch, args, yha, knownSiblingCount, log) {
       detected_at: nowIso(),
     };
     upsertManualFollowup(args.cacheDir, entry);
-    log('manual-followup', { yha_id: yha._id, area_id: areaId, reason });
-    return { outcome: 'manual-followup', yha_id: yha._id };
+    log('manual-followup', { leaf_id: leaf._id, area_id: areaId, reason });
+    return { outcome: 'manual-followup', leaf_id: leaf._id };
   }
 
   usBefore = matched[0];
   userSettingsId = usBefore._id;
-  if (usBefore.contact_id !== yha._id) {
+  if (usBefore.contact_id !== leaf._id) {
     usAfter = JSON.parse(JSON.stringify(usBefore));
-    usAfter.contact_id = yha._id;
+    usAfter.contact_id = leaf._id;
     fieldsChanged.push('user-settings.contact_id');
   }
 
   const userDoc = await couch.tryGet(args.usersDb, userSettingsId);
   if (!userDoc) {
-    log('warn', { area_id: areaId, yha_id: yha._id, user_id: userSettingsId, msg: 'user doc missing in _users' });
+    log('warn', { area_id: areaId, leaf_id: leaf._id, user_id: userSettingsId, msg: 'user doc missing in _users' });
   } else {
     const fids = Array.isArray(userDoc.facility_id) ? userDoc.facility_id : [];
     if (!fids.includes(areaId)) {
-      log('warn', { area_id: areaId, yha_id: yha._id, user_id: userSettingsId, msg: 'user.facility_id does not contain areaId' });
+      log('warn', { area_id: areaId, leaf_id: leaf._id, user_id: userSettingsId, msg: 'user.facility_id does not contain areaId' });
     }
     userBefore = userDoc;
-    if (userDoc.contact_id !== yha._id) {
+    if (userDoc.contact_id !== leaf._id) {
       userAfter = JSON.parse(JSON.stringify(userDoc));
-      userAfter.contact_id = yha._id;
+      userAfter.contact_id = leaf._id;
       fieldsChanged.push('user.contact_id');
     }
   }
 
-  const cacheKey = yha._id;
+  const cacheKey = leaf._id;
 
   // existing-cache guard
   if (recordExists(args.cacheDir, cacheKey) && !args.refreshCache) {
-    log('cache-exists', { yha_id: yha._id, area_id: areaId, msg: 'cache entry exists, refusing to overwrite — pass --refresh-cache' });
-    return { outcome: 'cache-exists', yha_id: yha._id };
+    log('cache-exists', { leaf_id: leaf._id, area_id: areaId, msg: 'cache entry exists, refusing to overwrite — pass --refresh-cache' });
+    return { outcome: 'cache-exists', leaf_id: leaf._id };
   }
 
   const status = {
@@ -613,8 +642,8 @@ async function planForYha(couch, args, yha, knownSiblingCount, log) {
   };
 
   const summary = {
-    yha_id: yha._id,
-    yha_area_id: areaId,
+    leaf_id: leaf._id,
+    area_id: areaId,
     user_id: userSettingsId,
     fields_changed: fieldsChanged,
     detected_at: nowIso(),
@@ -623,7 +652,7 @@ async function planForYha(couch, args, yha, knownSiblingCount, log) {
   };
 
   writeRecord(args.cacheDir, cacheKey, {
-    yha,
+    yha: leaf,
     areaBefore: area,
     areaAfter,
     usBefore, usAfter,
@@ -631,8 +660,8 @@ async function planForYha(couch, args, yha, knownSiblingCount, log) {
     summary, status,
   });
 
-  log('cached', { yha_id: yha._id, area_id: areaId, fields: fieldsChanged });
-  return { outcome: 'cached', yha_id: yha._id };
+  log('cached', { leaf_id: leaf._id, area_id: areaId, fields: fieldsChanged });
+  return { outcome: 'cached', leaf_id: leaf._id };
 }
 
 // ---------------------------------------------------------------------------
@@ -815,7 +844,7 @@ async function runDryRun(couch, args, logger) {
   const handle = async (yha, knownSiblingCount) => {
     summary.scanned++;
     try {
-      const r = await planForYha(couch, args, yha, knownSiblingCount, logger.log);
+      const r = await planForLeaf(couch, args, yha, knownSiblingCount, logger.log);
       if (r.outcome === 'cached') { summary.cached++; summary.needs_fix++; }
       else if (r.outcome === 'already-correct') summary.already_correct++;
       else if (r.outcome === 'skipped') summary.skipped++;
@@ -832,8 +861,8 @@ async function runDryRun(couch, args, logger) {
     if (!yha) {
       logger.log('error', { yha_id: args.yha, msg: 'YHA doc not found' });
       summary.errors++;
-    } else if (yha.contact_type !== 'yha') {
-      logger.log('error', { yha_id: args.yha, msg: `expected contact_type=yha, got ${yha.contact_type}` });
+    } else if (yha.contact_type !== args.leafContactType) {
+      logger.log('error', { yha_id: args.yha, msg: `expected contact_type=${args.leafContactType}, got ${yha.contact_type}` });
       summary.errors++;
     } else {
       // single-yha mode: planForYha looks up siblings itself
@@ -845,7 +874,7 @@ async function runDryRun(couch, args, logger) {
   // bulk mode: collect all YHAs, group by parent area so planForYha can be
   // told the sibling count without re-querying per YHA.
   const all = [];
-  for await (const yha of iterateAllYhas(couch, args.medicDb, args.pageSize)) {
+  for await (const yha of iterateAllLeaves(couch, args.medicDb, args.pageSize, args.leafContactType)) {
     all.push(yha);
   }
   logger.log('collected', { yha_count: all.length });
