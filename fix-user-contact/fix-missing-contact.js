@@ -165,9 +165,6 @@ function parseArgs(argv) {
   if (!args.cacheDir) {
     args.cacheDir = path.join(__dirname, 'missing-contact-cache');
   }
-  // Back-compat alias: downstream code paths still consult args.yha until
-  // their renames land in subsequent commits. Removed once those land.
-  args.yha = args.leafId;
   return args;
 }
 
@@ -480,13 +477,10 @@ function upsertManualFollowup(cacheDir, entry) {
 // Idempotent multi-pass migration. Safe to run on every invocation.
 //
 //   Pass 1: rename folders keyed by area._id to leaf._id (legacy layout).
-//   Pass 2: per-folder, rename yha-named files to leaf/area names and
-//           rewrite summary.{yha_id,yha_area_id} to {leaf_id,area_id}.
+//   Pass 2: per-folder, rename yha-named files to leaf/area names,
+//           rewrite summary.{yha_id,yha_area_id} to {leaf_id,area_id},
+//           and rewrite status.yha_area to status.area.
 //   Pass 3: rewrite manual-followup.json entry keys.
-//
-// The status.json key (yha_area → area) is migrated in a later commit
-// alongside the apply-mode read change so the script never has a window
-// where the on-disk key and the reader disagree.
 function migrateCacheLayout(cacheDir, log) {
   if (!fs.existsSync(cacheDir)) return { migrated: 0, skipped: 0 };
 
@@ -554,8 +548,26 @@ function migrateCacheLayout(cacheDir, log) {
       }
     }
 
-    if (renamedFiles.length || summaryMutated) {
-      log('migrate-files', { folder: name, renamed: renamedFiles, summary: summaryMutated });
+    let statusMutated = false;
+    const statusPath = path.join(folder, CACHE_FILES.status);
+    if (fs.existsSync(statusPath)) {
+      let status;
+      try { status = readJson(statusPath); } catch (_) { status = null; }
+      if (status && typeof status === 'object' && status.yha_area != null) {
+        if (status.area == null) status.area = status.yha_area;
+        delete status.yha_area;
+        statusMutated = true;
+        writeJson(statusPath, status);
+      }
+    }
+
+    if (renamedFiles.length || summaryMutated || statusMutated) {
+      log('migrate-files', {
+        folder: name,
+        renamed: renamedFiles,
+        summary: summaryMutated,
+        status: statusMutated,
+      });
     }
   }
 
@@ -739,7 +751,7 @@ async function planForLeaf(couch, args, leaf, knownSiblingCount, log) {
   }
 
   const status = {
-    yha_area: newStatusEntry(),
+    area: newStatusEntry(),
     'user-settings': usAfter ? newStatusEntry() : { state: 'skipped', reason: usBefore ? 'unchanged' : 'no user-settings doc matched' },
     user: userAfter ? newStatusEntry() : { state: 'skipped', reason: userBefore ? 'unchanged' : 'no user doc' },
   };
@@ -794,28 +806,28 @@ async function applyDoc(couch, db, before, after, statusEntry, args) {
 async function applyRecord(couch, args, key, log) {
   const rec = readRecord(args.cacheDir, key);
   if (!rec.summary || !rec.areaBefore || !rec.areaAfter) {
-    log('error', { yha_id: key, msg: 'incomplete cache entry' });
+    log('error', { leaf_id: key, msg: 'incomplete cache entry' });
     return { outcome: 'error' };
   }
   const ctx = { leaf_id: rec.summary.leaf_id, area_id: rec.summary.area_id };
   const status = rec.status || {
-    yha_area: newStatusEntry(),
+    area: newStatusEntry(),
     'user-settings': rec.usAfter ? newStatusEntry() : { state: 'skipped' },
     user: rec.userAfter ? newStatusEntry() : { state: 'skipped' },
   };
 
-  // 1) yha_area
-  if (status.yha_area.state === 'pending' || status.yha_area.state === 'stale') {
+  // 1) area
+  if (status.area.state === 'pending' || status.area.state === 'stale') {
     try {
-      const r = await applyDoc(couch, args.medicDb, rec.areaBefore, rec.areaAfter, status.yha_area, args);
-      Object.assign(status.yha_area, r);
+      const r = await applyDoc(couch, args.medicDb, rec.areaBefore, rec.areaAfter, status.area, args);
+      Object.assign(status.area, r);
       writeStatus(args.cacheDir, key, status);
       if (r.state === 'stale') {
-        log('stale', { ...ctx, doc: 'yha_area', reason: r.reason });
+        log('stale', { ...ctx, doc: 'area', reason: r.reason });
         return { outcome: 'stale' };
       }
     } catch (err) {
-      log('error', { ...ctx, doc: 'yha_area', err: err.message });
+      log('error', { ...ctx, doc: 'area', err: err.message });
       return { outcome: 'error' };
     }
   }
@@ -852,7 +864,7 @@ async function applyRecord(couch, args, key, log) {
     }
   }
 
-  const states = [status.yha_area.state, status['user-settings'].state, status.user.state];
+  const states = [status.area.state, status['user-settings'].state, status.user.state];
   const allDone = states.every(s => s === 'applied' || s === 'skipped');
   if (allDone) {
     log('fixed', ctx);
@@ -884,15 +896,15 @@ function printStatusTable(cacheDir) {
     const rec = readRecord(cacheDir, id);
     const s = rec.status || {};
     rows.push({
-      yha_id: id,
-      yha_area: (s.yha_area && s.yha_area.state) || '?',
+      leaf_id: id,
+      area: (s.area && s.area.state) || '?',
       user_settings: (s['user-settings'] && s['user-settings'].state) || '?',
       user: (s.user && s.user.state) || '?',
       area_id: rec.summary && rec.summary.area_id || '?',
       user_id: rec.summary && rec.summary.user_id || '-',
     });
   }
-  const cols = ['yha_id', 'yha_area', 'user_settings', 'user', 'area_id', 'user_id'];
+  const cols = ['leaf_id', 'area', 'user_settings', 'user', 'area_id', 'user_id'];
   const widths = {};
   for (const c of cols) {
     widths[c] = Math.max(c.length, ...rows.map(r => String(r[c]).length));
@@ -904,7 +916,7 @@ function printStatusTable(cacheDir) {
 
   const tally = { applied: 0, pending: 0, stale: 0, skipped: 0, partial: 0, fixed: 0 };
   for (const r of rows) {
-    const states = [r.yha_area, r.user_settings, r.user];
+    const states = [r.area, r.user_settings, r.user];
     const allDone = states.every(s => s === 'applied' || s === 'skipped');
     const anyApplied = states.some(s => s === 'applied');
     const anyStale = states.some(s => s === 'stale');
@@ -944,10 +956,10 @@ async function runDryRun(couch, args, logger) {
     errors: 0,
   };
 
-  const handle = async (yha, knownSiblingCount) => {
+  const handle = async (leaf, knownSiblingCount) => {
     summary.scanned++;
     try {
-      const r = await planForLeaf(couch, args, yha, knownSiblingCount, logger.log);
+      const r = await planForLeaf(couch, args, leaf, knownSiblingCount, logger.log);
       if (r.outcome === 'cached') { summary.cached++; summary.needs_fix++; }
       else if (r.outcome === 'already-correct') summary.already_correct++;
       else if (r.outcome === 'skipped') summary.skipped++;
@@ -955,51 +967,54 @@ async function runDryRun(couch, args, logger) {
       else if (r.outcome === 'cache-exists') { summary.cache_exists++; summary.needs_fix++; }
     } catch (err) {
       summary.errors++;
-      logger.log('error', { yha_id: yha._id, err: err.message });
+      logger.log('error', { leaf_id: leaf._id, err: err.message });
     }
   };
 
-  if (args.yha) {
-    const yha = await couch.tryGet(args.medicDb, args.yha);
-    if (!yha) {
-      logger.log('error', { yha_id: args.yha, msg: 'YHA doc not found' });
+  if (args.leafId) {
+    const leaf = await couch.tryGet(args.medicDb, args.leafId);
+    if (!leaf) {
+      logger.log('error', { leaf_id: args.leafId, msg: 'leaf doc not found' });
       summary.errors++;
-    } else if (yha.contact_type !== args.leafContactType) {
-      logger.log('error', { yha_id: args.yha, msg: `expected contact_type=${args.leafContactType}, got ${yha.contact_type}` });
+    } else if (leaf.contact_type !== args.leafContactType) {
+      logger.log('error', {
+        leaf_id: args.leafId,
+        msg: `expected contact_type=${args.leafContactType}, got ${leaf.contact_type}`,
+      });
       summary.errors++;
     } else {
-      // single-yha mode: planForYha looks up siblings itself
-      await handle(yha, undefined);
+      // single-leaf mode: planForLeaf looks up siblings itself
+      await handle(leaf, undefined);
     }
     return summary;
   }
 
-  // bulk mode: collect all YHAs, group by parent area so planForYha can be
-  // told the sibling count without re-querying per YHA.
+  // bulk mode: collect all leaves, group by parent area so planForLeaf can be
+  // told the sibling count without re-querying per leaf.
   const all = [];
-  for await (const yha of iterateAllLeaves(couch, args.medicDb, args.pageSize, args.leafContactType)) {
-    all.push(yha);
+  for await (const leaf of iterateAllLeaves(couch, args.medicDb, args.pageSize, args.leafContactType)) {
+    all.push(leaf);
   }
-  logger.log('collected', { yha_count: all.length });
+  logger.log('collected', { leaf_count: all.length });
 
   const byArea = new Map();
   const orphans = [];
-  for (const yha of all) {
-    const aid = yha.parent && yha.parent._id;
-    if (!aid) { orphans.push(yha); continue; }
+  for (const leaf of all) {
+    const aid = leaf.parent && leaf.parent._id;
+    if (!aid) { orphans.push(leaf); continue; }
     if (!byArea.has(aid)) byArea.set(aid, []);
-    byArea.get(aid).push(yha);
+    byArea.get(aid).push(leaf);
   }
 
-  for (const yha of orphans) {
+  for (const leaf of orphans) {
     summary.scanned++;
     summary.skipped++;
-    logger.log('skipped', { yha_id: yha._id, reason: 'yha has no parent._id' });
+    logger.log('skipped', { leaf_id: leaf._id, reason: 'leaf has no parent._id' });
   }
 
   for (const [, group] of byArea) {
-    for (const yha of group) {
-      await handle(yha, group.length);
+    for (const leaf of group) {
+      await handle(leaf, group.length);
     }
   }
 
@@ -1015,8 +1030,8 @@ async function runApply(couch, args, logger) {
   }
 
   let entries;
-  if (args.yha) {
-    entries = [args.yha];
+  if (args.leafId) {
+    entries = [args.leafId];
   } else {
     entries = fs.readdirSync(args.cacheDir, { withFileTypes: true })
       .filter(e => e.isDirectory())
@@ -1026,7 +1041,7 @@ async function runApply(couch, args, logger) {
 
   for (const key of entries) {
     if (!recordExists(args.cacheDir, key)) {
-      logger.log('skipped', { yha_id: key, reason: 'no cache entry' });
+      logger.log('skipped', { leaf_id: key, reason: 'no cache entry' });
       continue;
     }
     summary.records++;
@@ -1035,7 +1050,7 @@ async function runApply(couch, args, logger) {
     const r = await applyRecord(couch, args, key, logger.log);
     const after = readRecord(args.cacheDir, key);
     if (after.status) {
-      const newlyApplied = ['yha_area', 'user-settings', 'user'].filter((k, i) => {
+      const newlyApplied = ['area', 'user-settings', 'user'].filter((k, i) => {
         const post = after.status[k] && after.status[k].state;
         const pre = beforeStates[i];
         return post === 'applied' && pre !== 'applied';
@@ -1057,7 +1072,7 @@ async function main() {
     // run migration even on --status so the table reflects the new layout
     if (fs.existsSync(args.cacheDir)) {
       const m = migrateCacheLayout(args.cacheDir, () => {});
-      if (m.migrated > 0) process.stdout.write(`(migrated ${m.migrated} cache folders to yha-keyed layout)\n`);
+      if (m.migrated > 0) process.stdout.write(`(migrated ${m.migrated} cache folders to leaf-keyed layout)\n`);
     }
     printStatusTable(args.cacheDir);
     return 0;
@@ -1073,10 +1088,10 @@ async function main() {
 
   let summary;
   if (args.apply) {
-    logger.log('start', { mode: 'apply', cache: args.cacheDir, single_yha: args.yha || null });
+    logger.log('start', { mode: 'apply', cache: args.cacheDir, single_leaf: args.leafId || null });
     summary = await runApply(couch, args, logger);
   } else {
-    logger.log('start', { mode: 'dry-run', cache: args.cacheDir, single_yha: args.yha || null });
+    logger.log('start', { mode: 'dry-run', cache: args.cacheDir, single_leaf: args.leafId || null });
     summary = await runDryRun(couch, args, logger);
   }
   logger.log('summary', summary);
