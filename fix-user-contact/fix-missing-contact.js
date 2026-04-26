@@ -28,6 +28,7 @@ CONNECTION
 
 SCOPE
   --yha <id>             process only this single YHA _id (skips Mango scan)
+                         use this to handle multi-YHA areas that bulk mode skips
   --page-size <n>        Mango page size                (default: 200)
 
 CACHE
@@ -38,6 +39,19 @@ CACHE
                          "applied" in status.json (faster bulk re-runs)
 
   -h, --help             print this help
+
+CACHE LAYOUT
+  Each cache record is a folder named after the YHA's _id (not the YHA Area
+  _id), so multiple YHAs sharing one area each get their own slot. Older
+  caches keyed by yha_area._id are auto-migrated on startup.
+
+MULTI-YHA AREAS
+  Bulk mode skips any YHA Area that has more than one YHA, since the
+  yha_area.contact._id field can only point to one YHA. Use --yha <id> to
+  pick one YHA explicitly and run it through. Note: applying multiple YHAs
+  at the same area in sequence will overwrite area.contact._id each time —
+  whichever is applied last wins for the area's contact pointer. The
+  per-YHA user-settings and user fixes are independent and all stick.
 
 EXIT CODES
   0  success (nothing to do, or all planned work completed)
@@ -99,12 +113,21 @@ function parseArgs(argv) {
 class Couch {
   constructor(baseUrl) {
     if (!baseUrl) throw new Error('--couch-url (or env COUCH_URL) is required');
-    this.base = baseUrl.replace(/\/+$/, '');
+    const u = new URL(baseUrl);
+    if (u.username || u.password) {
+      this.authHeader = 'Basic ' + Buffer.from(
+        `${decodeURIComponent(u.username)}:${decodeURIComponent(u.password)}`
+      ).toString('base64');
+      u.username = '';
+      u.password = '';
+    }
+    this.base = u.toString().replace(/\/+$/, '');
   }
 
   async _req(method, urlPath, body) {
     const url = `${this.base}${urlPath}`;
     const opts = { method, headers: { 'Accept': 'application/json' } };
+    if (this.authHeader) opts.headers['Authorization'] = this.authHeader;
     if (body !== undefined) {
       opts.headers['Content-Type'] = 'application/json';
       opts.body = JSON.stringify(body);
@@ -212,6 +235,17 @@ async function findUserSettings(couch, medicDb, areaId) {
   return res.docs || [];
 }
 
+async function findYhasAtArea(couch, medicDb, areaId) {
+  const res = await couch.find(medicDb, {
+    selector: {
+      contact_type: 'yha',
+      'parent._id': areaId,
+    },
+    limit: 50,
+  });
+  return res.docs || [];
+}
+
 async function* iterateAllYhas(couch, medicDb, pageSize) {
   let bookmark = null;
   while (true) {
@@ -230,7 +264,7 @@ async function* iterateAllYhas(couch, medicDb, pageSize) {
 }
 
 // ---------------------------------------------------------------------------
-// cache layout
+// cache layout — folder key is now yha._id (was yha_area._id pre-migration)
 // ---------------------------------------------------------------------------
 
 const CACHE_FILES = {
@@ -245,15 +279,15 @@ const CACHE_FILES = {
   status: 'status.json',
 };
 
-function recordDir(cacheDir, areaId) {
-  return path.join(cacheDir, areaId);
+function recordDir(cacheDir, key) {
+  return path.join(cacheDir, key);
 }
-function recordExists(cacheDir, areaId) {
-  return fs.existsSync(path.join(recordDir(cacheDir, areaId), CACHE_FILES.summary));
+function recordExists(cacheDir, key) {
+  return fs.existsSync(path.join(recordDir(cacheDir, key), CACHE_FILES.summary));
 }
 
-function writeRecord(cacheDir, areaId, payload) {
-  const dir = recordDir(cacheDir, areaId);
+function writeRecord(cacheDir, key, payload) {
+  const dir = recordDir(cacheDir, key);
   ensureDir(dir);
   writeJson(path.join(dir, CACHE_FILES.yha), payload.yha);
   writeJson(path.join(dir, CACHE_FILES.areaBefore), payload.areaBefore);
@@ -266,8 +300,8 @@ function writeRecord(cacheDir, areaId, payload) {
   writeJson(path.join(dir, CACHE_FILES.status), payload.status);
 }
 
-function readRecord(cacheDir, areaId) {
-  const dir = recordDir(cacheDir, areaId);
+function readRecord(cacheDir, key) {
+  const dir = recordDir(cacheDir, key);
   const optional = (name) => {
     const p = path.join(dir, name);
     return fs.existsSync(p) ? readJson(p) : null;
@@ -286,19 +320,50 @@ function readRecord(cacheDir, areaId) {
   };
 }
 
-function writeStatus(cacheDir, areaId, status) {
-  writeJson(path.join(recordDir(cacheDir, areaId), CACHE_FILES.status), status);
+function writeStatus(cacheDir, key, status) {
+  writeJson(path.join(recordDir(cacheDir, key), CACHE_FILES.status), status);
 }
 
 function newStatusEntry() {
   return { state: 'pending', applied_rev: null, applied_at: null };
 }
 
+// One-shot migration: rename folders that are still keyed by yha_area._id
+// to be keyed by yha._id. Idempotent and safe to re-run.
+function migrateCacheLayout(cacheDir, log) {
+  if (!fs.existsSync(cacheDir)) return { migrated: 0, skipped: 0 };
+  const entries = fs.readdirSync(cacheDir, { withFileTypes: true })
+    .filter(e => e.isDirectory())
+    .map(e => e.name);
+  let migrated = 0;
+  let skipped = 0;
+  for (const name of entries) {
+    const summaryPath = path.join(cacheDir, name, CACHE_FILES.summary);
+    if (!fs.existsSync(summaryPath)) continue;
+    let summary;
+    try { summary = readJson(summaryPath); } catch (_) { continue; }
+    if (!summary.yha_id) continue;
+    if (name === summary.yha_id) continue; // already yha-keyed
+    if (name !== summary.yha_area_id) continue; // unrecognized layout, leave alone
+    const target = path.join(cacheDir, summary.yha_id);
+    if (fs.existsSync(target)) {
+      log('migrate-skip', { from: name, to: summary.yha_id, reason: 'target already exists' });
+      skipped++;
+      continue;
+    }
+    fs.renameSync(path.join(cacheDir, name), target);
+    log('migrate', { from: name, to: summary.yha_id });
+    migrated++;
+  }
+  return { migrated, skipped };
+}
+
 // ---------------------------------------------------------------------------
 // dry-run for a single YHA
 // ---------------------------------------------------------------------------
 
-async function planForYha(couch, args, yha, log) {
+// `siblingPolicy` is 'skip' (bulk) or 'warn' (single-yha mode)
+async function planForYha(couch, args, yha, siblingPolicy, knownSiblingCount, log) {
   if (!yha.parent || !yha.parent._id) {
     log('skipped', { yha_id: yha._id, reason: 'yha has no parent._id' });
     return { outcome: 'skipped' };
@@ -314,6 +379,30 @@ async function planForYha(couch, args, yha, log) {
     return { outcome: 'skipped' };
   }
 
+  // sibling check — multiple YHAs sharing a YHA Area
+  let siblingCount = knownSiblingCount;
+  if (siblingCount === undefined) {
+    const siblings = await findYhasAtArea(couch, args.medicDb, areaId);
+    siblingCount = siblings.length;
+    if (siblingPolicy === 'skip' && siblingCount > 1) {
+      log('multi-yha-skip', {
+        area_id: areaId,
+        yha_id: yha._id,
+        siblings: siblings.length,
+        yha_ids: siblings.map(d => d._id),
+      });
+      return { outcome: 'multi-yha-skip', area_id: areaId };
+    }
+    if (siblingPolicy === 'warn' && siblingCount > 1) {
+      log('warn', {
+        area_id: areaId,
+        yha_id: yha._id,
+        msg: `area has ${siblingCount} YHAs — proceeding because --yha was specified; other YHAs at this area are NOT touched`,
+        siblings: siblings.map(d => d._id),
+      });
+    }
+  }
+
   const issues = detectDiscrepancy(yha, area);
   if (issues.length === 0) {
     log('already-correct', { yha_id: yha._id, area_id: areaId });
@@ -323,19 +412,40 @@ async function planForYha(couch, args, yha, log) {
   const areaAfter = buildAreaAfter(yha, area);
   const fieldsChanged = ['yha_area.contact', ...issues];
 
-  const usDocs = await findUserSettings(couch, args.medicDb, areaId);
+  // user-settings lookup: filter by facility_id, then narrow to the one whose
+  // contact_id either matches this yha (already correct) or matches the
+  // creator-uuid that the bug writes (corrupt). For multi-yha areas the
+  // facility_id query alone is ambiguous.
+  const usCandidates = await findUserSettings(couch, args.medicDb, areaId);
   let usBefore = null;
   let usAfter = null;
   let userBefore = null;
   let userAfter = null;
   let userSettingsId = null;
 
-  if (usDocs.length === 0) {
-    log('warn', { area_id: areaId, msg: 'no user-settings found for facility_id' });
-  } else if (usDocs.length > 1) {
-    log('warn', { area_id: areaId, msg: `multiple user-settings (${usDocs.length}) — taking none, manual review required`, ids: usDocs.map(d => d._id) });
+  const expectedCorrupt = (yha.meta && yha.meta.created_by_person_uuid) || null;
+  const matched = usCandidates.filter(d =>
+    d.contact_id === yha._id || (expectedCorrupt && d.contact_id === expectedCorrupt)
+  );
+
+  if (usCandidates.length === 0) {
+    log('warn', { area_id: areaId, yha_id: yha._id, msg: 'no user-settings found for facility_id' });
+  } else if (matched.length === 0) {
+    log('warn', {
+      area_id: areaId,
+      yha_id: yha._id,
+      msg: `${usCandidates.length} user-settings at area but none match this YHA (by contact_id or creator uuid)`,
+      candidate_ids: usCandidates.map(d => d._id),
+    });
+  } else if (matched.length > 1) {
+    log('warn', {
+      area_id: areaId,
+      yha_id: yha._id,
+      msg: `multiple user-settings (${matched.length}) match this YHA — manual review required`,
+      ids: matched.map(d => d._id),
+    });
   } else {
-    usBefore = usDocs[0];
+    usBefore = matched[0];
     userSettingsId = usBefore._id;
     if (usBefore.contact_id !== yha._id) {
       usAfter = JSON.parse(JSON.stringify(usBefore));
@@ -345,11 +455,11 @@ async function planForYha(couch, args, yha, log) {
 
     const userDoc = await couch.tryGet(args.usersDb, userSettingsId);
     if (!userDoc) {
-      log('warn', { area_id: areaId, user_id: userSettingsId, msg: 'user doc missing in _users' });
+      log('warn', { area_id: areaId, yha_id: yha._id, user_id: userSettingsId, msg: 'user doc missing in _users' });
     } else {
       const fids = Array.isArray(userDoc.facility_id) ? userDoc.facility_id : [];
       if (!fids.includes(areaId)) {
-        log('warn', { area_id: areaId, user_id: userSettingsId, msg: 'user.facility_id does not contain areaId' });
+        log('warn', { area_id: areaId, yha_id: yha._id, user_id: userSettingsId, msg: 'user.facility_id does not contain areaId' });
       }
       userBefore = userDoc;
       if (userDoc.contact_id !== yha._id) {
@@ -360,15 +470,17 @@ async function planForYha(couch, args, yha, log) {
     }
   }
 
+  const cacheKey = yha._id;
+
   // existing-cache guard
-  if (recordExists(args.cacheDir, areaId) && !args.refreshCache) {
-    log('cache-exists', { area_id: areaId, msg: 'cache entry exists, refusing to overwrite — pass --refresh-cache' });
-    return { outcome: 'cache-exists', area_id: areaId };
+  if (recordExists(args.cacheDir, cacheKey) && !args.refreshCache) {
+    log('cache-exists', { yha_id: yha._id, area_id: areaId, msg: 'cache entry exists, refusing to overwrite — pass --refresh-cache' });
+    return { outcome: 'cache-exists', yha_id: yha._id };
   }
 
   const status = {
     yha_area: newStatusEntry(),
-    'user-settings': usAfter ? newStatusEntry() : { state: 'skipped', reason: usBefore ? 'unchanged' : 'no user-settings doc' },
+    'user-settings': usAfter ? newStatusEntry() : { state: 'skipped', reason: usBefore ? 'unchanged' : 'no user-settings doc matched' },
     user: userAfter ? newStatusEntry() : { state: 'skipped', reason: userBefore ? 'unchanged' : 'no user doc' },
   };
 
@@ -379,9 +491,10 @@ async function planForYha(couch, args, yha, log) {
     fields_changed: fieldsChanged,
     detected_at: nowIso(),
     issues,
+    siblings_at_area: siblingCount,
   };
 
-  writeRecord(args.cacheDir, areaId, {
+  writeRecord(args.cacheDir, cacheKey, {
     yha,
     areaBefore: area,
     areaAfter,
@@ -391,7 +504,7 @@ async function planForYha(couch, args, yha, log) {
   });
 
   log('cached', { yha_id: yha._id, area_id: areaId, fields: fieldsChanged });
-  return { outcome: 'cached', area_id: areaId };
+  return { outcome: 'cached', yha_id: yha._id };
 }
 
 // ---------------------------------------------------------------------------
@@ -399,7 +512,6 @@ async function planForYha(couch, args, yha, log) {
 // ---------------------------------------------------------------------------
 
 async function applyDoc(couch, db, before, after, statusEntry, args) {
-  // Already applied (idempotent skip)
   if (args.trustStatus && statusEntry.state === 'applied') {
     return { state: 'applied', skipped: true };
   }
@@ -413,19 +525,19 @@ async function applyDoc(couch, db, before, after, statusEntry, args) {
   if (live._rev !== before._rev) {
     return { state: 'stale', reason: `live _rev ${live._rev} != cached before _rev ${before._rev}` };
   }
-  // Safe to apply
   const toWrite = JSON.parse(JSON.stringify(after));
   toWrite._rev = live._rev;
   const res = await couch.put(db, toWrite);
   return { state: 'applied', applied_rev: res.rev, applied_at: nowIso() };
 }
 
-async function applyRecord(couch, args, areaId, log) {
-  const rec = readRecord(args.cacheDir, areaId);
+async function applyRecord(couch, args, key, log) {
+  const rec = readRecord(args.cacheDir, key);
   if (!rec.summary || !rec.areaBefore || !rec.areaAfter) {
-    log('error', { area_id: areaId, msg: 'incomplete cache entry' });
+    log('error', { yha_id: key, msg: 'incomplete cache entry' });
     return { outcome: 'error' };
   }
+  const ctx = { yha_id: rec.summary.yha_id, area_id: rec.summary.yha_area_id };
   const status = rec.status || {
     yha_area: newStatusEntry(),
     'user-settings': rec.usAfter ? newStatusEntry() : { state: 'skipped' },
@@ -437,13 +549,13 @@ async function applyRecord(couch, args, areaId, log) {
     try {
       const r = await applyDoc(couch, args.medicDb, rec.areaBefore, rec.areaAfter, status.yha_area, args);
       Object.assign(status.yha_area, r);
-      writeStatus(args.cacheDir, areaId, status);
+      writeStatus(args.cacheDir, key, status);
       if (r.state === 'stale') {
-        log('stale', { area_id: areaId, doc: 'yha_area', reason: r.reason });
+        log('stale', { ...ctx, doc: 'yha_area', reason: r.reason });
         return { outcome: 'stale' };
       }
     } catch (err) {
-      log('error', { area_id: areaId, doc: 'yha_area', err: err.message });
+      log('error', { ...ctx, doc: 'yha_area', err: err.message });
       return { outcome: 'error' };
     }
   }
@@ -453,13 +565,13 @@ async function applyRecord(couch, args, areaId, log) {
     try {
       const r = await applyDoc(couch, args.medicDb, rec.usBefore, rec.usAfter, status['user-settings'], args);
       Object.assign(status['user-settings'], r);
-      writeStatus(args.cacheDir, areaId, status);
+      writeStatus(args.cacheDir, key, status);
       if (r.state === 'stale') {
-        log('stale', { area_id: areaId, doc: 'user-settings', reason: r.reason });
+        log('stale', { ...ctx, doc: 'user-settings', reason: r.reason });
         return { outcome: 'partial' };
       }
     } catch (err) {
-      log('error', { area_id: areaId, doc: 'user-settings', err: err.message });
+      log('error', { ...ctx, doc: 'user-settings', err: err.message });
       return { outcome: 'partial' };
     }
   }
@@ -469,25 +581,24 @@ async function applyRecord(couch, args, areaId, log) {
     try {
       const r = await applyDoc(couch, args.usersDb, rec.userBefore, rec.userAfter, status.user, args);
       Object.assign(status.user, r);
-      writeStatus(args.cacheDir, areaId, status);
+      writeStatus(args.cacheDir, key, status);
       if (r.state === 'stale') {
-        log('stale', { area_id: areaId, doc: 'user', reason: r.reason });
+        log('stale', { ...ctx, doc: 'user', reason: r.reason });
         return { outcome: 'partial' };
       }
     } catch (err) {
-      log('error', { area_id: areaId, doc: 'user', err: err.message });
+      log('error', { ...ctx, doc: 'user', err: err.message });
       return { outcome: 'partial' };
     }
   }
 
-  // determine record outcome
   const states = [status.yha_area.state, status['user-settings'].state, status.user.state];
   const allDone = states.every(s => s === 'applied' || s === 'skipped');
   if (allDone) {
-    log('fixed', { area_id: areaId });
+    log('fixed', ctx);
     return { outcome: 'fixed' };
   }
-  log('partial', { area_id: areaId, states });
+  log('partial', { ...ctx, states });
   return { outcome: 'partial' };
 }
 
@@ -513,15 +624,15 @@ function printStatusTable(cacheDir) {
     const rec = readRecord(cacheDir, id);
     const s = rec.status || {};
     rows.push({
-      yha_area_id: id,
+      yha_id: id,
       yha_area: (s.yha_area && s.yha_area.state) || '?',
       user_settings: (s['user-settings'] && s['user-settings'].state) || '?',
       user: (s.user && s.user.state) || '?',
-      yha_id: rec.summary && rec.summary.yha_id || '?',
+      area_id: rec.summary && rec.summary.yha_area_id || '?',
       user_id: rec.summary && rec.summary.user_id || '-',
     });
   }
-  const cols = ['yha_area_id', 'yha_area', 'user_settings', 'user', 'user_id', 'yha_id'];
+  const cols = ['yha_id', 'yha_area', 'user_settings', 'user', 'area_id', 'user_id'];
   const widths = {};
   for (const c of cols) {
     widths[c] = Math.max(c.length, ...rows.map(r => String(r[c]).length));
@@ -531,7 +642,6 @@ function printStatusTable(cacheDir) {
   process.stdout.write(cols.map(c => '-'.repeat(widths[c])).join('  ') + '\n');
   for (const r of rows) process.stdout.write(fmt(r) + '\n');
 
-  // tally
   const tally = { applied: 0, pending: 0, stale: 0, skipped: 0, partial: 0, fixed: 0 };
   for (const r of rows) {
     const states = [r.yha_area, r.user_settings, r.user];
@@ -563,17 +673,25 @@ function makeLogger() {
 }
 
 async function runDryRun(couch, args, logger) {
-  let scanned = 0;
-  const summary = { scanned: 0, needs_fix: 0, cached: 0, already_correct: 0, skipped: 0, cache_exists: 0, errors: 0 };
+  const summary = {
+    scanned: 0,
+    needs_fix: 0,
+    cached: 0,
+    already_correct: 0,
+    skipped: 0,
+    multi_yha_skipped: 0,
+    cache_exists: 0,
+    errors: 0,
+  };
 
-  const handle = async (yha) => {
-    scanned++;
-    summary.scanned = scanned;
+  const handle = async (yha, siblingPolicy, knownSiblingCount) => {
+    summary.scanned++;
     try {
-      const r = await planForYha(couch, args, yha, logger.log);
+      const r = await planForYha(couch, args, yha, siblingPolicy, knownSiblingCount, logger.log);
       if (r.outcome === 'cached') { summary.cached++; summary.needs_fix++; }
       else if (r.outcome === 'already-correct') summary.already_correct++;
       else if (r.outcome === 'skipped') summary.skipped++;
+      else if (r.outcome === 'multi-yha-skip') summary.multi_yha_skipped++;
       else if (r.outcome === 'cache-exists') { summary.cache_exists++; summary.needs_fix++; }
     } catch (err) {
       summary.errors++;
@@ -590,13 +708,53 @@ async function runDryRun(couch, args, logger) {
       logger.log('error', { yha_id: args.yha, msg: `expected contact_type=yha, got ${yha.contact_type}` });
       summary.errors++;
     } else {
-      await handle(yha);
+      // single-yha mode: warn on siblings, proceed regardless
+      await handle(yha, 'warn', undefined);
     }
-  } else {
-    for await (const yha of iterateAllYhas(couch, args.medicDb, args.pageSize)) {
-      await handle(yha);
-    }
+    return summary;
   }
+
+  // bulk mode: collect all YHAs, group by parent area, skip groups with >1
+  const all = [];
+  for await (const yha of iterateAllYhas(couch, args.medicDb, args.pageSize)) {
+    all.push(yha);
+  }
+  logger.log('collected', { yha_count: all.length });
+
+  const byArea = new Map();
+  const orphans = [];
+  for (const yha of all) {
+    const aid = yha.parent && yha.parent._id;
+    if (!aid) { orphans.push(yha); continue; }
+    if (!byArea.has(aid)) byArea.set(aid, []);
+    byArea.get(aid).push(yha);
+  }
+
+  for (const yha of orphans) {
+    summary.scanned++;
+    summary.skipped++;
+    logger.log('skipped', { yha_id: yha._id, reason: 'yha has no parent._id' });
+  }
+
+  for (const [aid, group] of byArea) {
+    if (group.length > 1) {
+      // skip every YHA in this group, single multi-yha-skip log per yha
+      for (const yha of group) {
+        summary.scanned++;
+        summary.multi_yha_skipped++;
+        logger.log('multi-yha-skip', {
+          area_id: aid,
+          yha_id: yha._id,
+          siblings: group.length,
+          yha_ids: group.map(d => d._id),
+          hint: `re-run with --yha ${yha._id} to handle this one explicitly`,
+        });
+      }
+      continue;
+    }
+    await handle(group[0], 'skip', 1);
+  }
+
   return summary;
 }
 
@@ -610,14 +768,7 @@ async function runApply(couch, args, logger) {
 
   let entries;
   if (args.yha) {
-    // resolve YHA -> areaId via the YHA itself, then look in cache
-    const yha = await couch.tryGet(args.medicDb, args.yha);
-    if (!yha || !yha.parent || !yha.parent._id) {
-      logger.log('error', { yha_id: args.yha, msg: 'cannot resolve area for single-yha apply' });
-      summary.errors++;
-      return summary;
-    }
-    entries = [yha.parent._id];
+    entries = [args.yha];
   } else {
     entries = fs.readdirSync(args.cacheDir, { withFileTypes: true })
       .filter(e => e.isDirectory())
@@ -625,16 +776,16 @@ async function runApply(couch, args, logger) {
       .sort();
   }
 
-  for (const areaId of entries) {
-    if (!recordExists(args.cacheDir, areaId)) {
-      logger.log('skipped', { area_id: areaId, reason: 'no cache entry' });
+  for (const key of entries) {
+    if (!recordExists(args.cacheDir, key)) {
+      logger.log('skipped', { yha_id: key, reason: 'no cache entry' });
       continue;
     }
     summary.records++;
-    const before = readRecord(args.cacheDir, areaId);
+    const before = readRecord(args.cacheDir, key);
     const beforeStates = before.status ? Object.values(before.status).map(s => s.state) : [];
-    const r = await applyRecord(couch, args, areaId, logger.log);
-    const after = readRecord(args.cacheDir, areaId);
+    const r = await applyRecord(couch, args, key, logger.log);
+    const after = readRecord(args.cacheDir, key);
     if (after.status) {
       const newlyApplied = ['yha_area', 'user-settings', 'user'].filter((k, i) => {
         const post = after.status[k] && after.status[k].state;
@@ -655,12 +806,21 @@ async function main() {
   const args = parseArgs(process.argv.slice(2));
 
   if (args.status) {
+    // run migration even on --status so the table reflects the new layout
+    if (fs.existsSync(args.cacheDir)) {
+      const m = migrateCacheLayout(args.cacheDir, () => {});
+      if (m.migrated > 0) process.stdout.write(`(migrated ${m.migrated} cache folders to yha-keyed layout)\n`);
+    }
     printStatusTable(args.cacheDir);
     return 0;
   }
 
   ensureDir(args.cacheDir);
   const logger = makeLogger();
+
+  const m = migrateCacheLayout(args.cacheDir, logger.log);
+  if (m.migrated || m.skipped) logger.log('migrate-summary', m);
+
   const couch = new Couch(args.couchUrl);
 
   let summary;
