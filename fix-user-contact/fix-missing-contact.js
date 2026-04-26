@@ -28,7 +28,6 @@ CONNECTION
 
 SCOPE
   --yha <id>             process only this single YHA _id (skips Mango scan)
-                         use this to handle multi-YHA areas that bulk mode skips
   --page-size <n>        Mango page size                (default: 200)
 
 CACHE
@@ -46,12 +45,21 @@ CACHE LAYOUT
   caches keyed by yha_area._id are auto-migrated on startup.
 
 MULTI-YHA AREAS
-  Bulk mode skips any YHA Area that has more than one YHA, since the
-  yha_area.contact._id field can only point to one YHA. Use --yha <id> to
-  pick one YHA explicitly and run it through. Note: applying multiple YHAs
-  at the same area in sequence will overwrite area.contact._id each time —
-  whichever is applied last wins for the area's contact pointer. The
-  per-YHA user-settings and user fixes are independent and all stick.
+  Bulk mode handles areas with multiple YHAs by mapping each YHA to its
+  user-settings via three rules in priority order:
+    1. user-settings.contact_id == yha._id          (already correct)
+    2. user-settings.contact_id == yha.meta.created_by_person_uuid
+                                                    (single-YHA areas only)
+    3. user-settings.name == formatName(yha.name)   (any case)
+  When 0 or >1 user-settings match a given YHA (e.g. the YHA was renamed
+  after the user account was created), the YHA is recorded in
+  <cache-dir>/manual-followup.json for human triage and skipped for this
+  run.
+
+  yha_area.contact._id can only point to one YHA, so for multi-YHA areas
+  each YHA's fix overwrites area.contact._id in sequence — whichever is
+  applied last wins for the area pointer. The per-YHA user-settings and
+  user fixes are independent and all stick.
 
 EXIT CODES
   0  success (nothing to do, or all planned work completed)
@@ -198,6 +206,15 @@ function ensureDir(dir) {
 
 function nowIso() { return new Date().toISOString(); }
 
+// Username derivation for matching user-settings to a YHA when the
+// contact_id-based match is unreliable (multi-YHA areas) or fails entirely
+// (renamed YHAs). Mirrors the rule used at user-provisioning time.
+function formatName(input) {
+  if (!input || typeof input !== 'string') return '';
+  const parts = input.trim().split(/\s+/).slice(0, 2);
+  return parts.join('_').toLowerCase();
+}
+
 // ---------------------------------------------------------------------------
 // dry-run detection
 // ---------------------------------------------------------------------------
@@ -328,6 +345,34 @@ function newStatusEntry() {
   return { state: 'pending', applied_rev: null, applied_at: null };
 }
 
+// Manual-followup triage file lives at the cache-dir root, not per-YHA, so the
+// operator has a single place to scan for cases that need human attention.
+const MANUAL_FOLLOWUP_FILE = 'manual-followup.json';
+
+function manualFollowupPath(cacheDir) {
+  return path.join(cacheDir, MANUAL_FOLLOWUP_FILE);
+}
+
+function readManualFollowup(cacheDir) {
+  const p = manualFollowupPath(cacheDir);
+  if (!fs.existsSync(p)) return [];
+  try {
+    const arr = readJson(p);
+    return Array.isArray(arr) ? arr : [];
+  } catch (_) {
+    return [];
+  }
+}
+
+function upsertManualFollowup(cacheDir, entry) {
+  ensureDir(cacheDir);
+  const arr = readManualFollowup(cacheDir);
+  const idx = arr.findIndex(e => e.yha_id === entry.yha_id);
+  if (idx >= 0) arr[idx] = entry;
+  else arr.push(entry);
+  writeJson(manualFollowupPath(cacheDir), arr);
+}
+
 // One-shot migration: rename folders that are still keyed by yha_area._id
 // to be keyed by yha._id. Idempotent and safe to re-run.
 function migrateCacheLayout(cacheDir, log) {
@@ -362,8 +407,7 @@ function migrateCacheLayout(cacheDir, log) {
 // dry-run for a single YHA
 // ---------------------------------------------------------------------------
 
-// `siblingPolicy` is 'skip' (bulk) or 'warn' (single-yha mode)
-async function planForYha(couch, args, yha, siblingPolicy, knownSiblingCount, log) {
+async function planForYha(couch, args, yha, knownSiblingCount, log) {
   if (!yha.parent || !yha.parent._id) {
     log('skipped', { yha_id: yha._id, reason: 'yha has no parent._id' });
     return { outcome: 'skipped' };
@@ -379,28 +423,23 @@ async function planForYha(couch, args, yha, siblingPolicy, knownSiblingCount, lo
     return { outcome: 'skipped' };
   }
 
-  // sibling check — multiple YHAs sharing a YHA Area
+  // sibling count — needed both as a warning signal and as the gate for the
+  // 'corrupt contact_id' matching rule below. Bulk mode pre-computes this;
+  // single-yha mode falls through and we look it up.
   let siblingCount = knownSiblingCount;
+  let siblingIds = null;
   if (siblingCount === undefined) {
     const siblings = await findYhasAtArea(couch, args.medicDb, areaId);
     siblingCount = siblings.length;
-    if (siblingPolicy === 'skip' && siblingCount > 1) {
-      log('multi-yha-skip', {
-        area_id: areaId,
-        yha_id: yha._id,
-        siblings: siblings.length,
-        yha_ids: siblings.map(d => d._id),
-      });
-      return { outcome: 'multi-yha-skip', area_id: areaId };
-    }
-    if (siblingPolicy === 'warn' && siblingCount > 1) {
-      log('warn', {
-        area_id: areaId,
-        yha_id: yha._id,
-        msg: `area has ${siblingCount} YHAs — proceeding because --yha was specified; other YHAs at this area are NOT touched`,
-        siblings: siblings.map(d => d._id),
-      });
-    }
+    siblingIds = siblings.map(d => d._id);
+  }
+  if (siblingCount > 1) {
+    log('warn', {
+      area_id: areaId,
+      yha_id: yha._id,
+      msg: `area has ${siblingCount} YHAs — yha_area.contact._id will favor whichever YHA is applied last; per-YHA user-settings/user fixes are independent`,
+      ...(siblingIds ? { siblings: siblingIds } : {}),
+    });
   }
 
   const issues = detectDiscrepancy(yha, area);
@@ -412,10 +451,13 @@ async function planForYha(couch, args, yha, siblingPolicy, knownSiblingCount, lo
   const areaAfter = buildAreaAfter(yha, area);
   const fieldsChanged = ['yha_area.contact', ...issues];
 
-  // user-settings lookup: filter by facility_id, then narrow to the one whose
-  // contact_id either matches this yha (already correct) or matches the
-  // creator-uuid that the bug writes (corrupt). For multi-yha areas the
-  // facility_id query alone is ambiguous.
+  // user-settings lookup: filter by facility_id, then narrow via three rules
+  // in priority order. In multi-YHA areas the corrupt rule is unsafe (the
+  // bad contact_id may actually belong to a sibling YHA's creator), so we
+  // gate it on siblingCount === 1.
+  //   1. exact:   contact_id === yha._id
+  //   2. corrupt: contact_id === yha.meta.created_by_person_uuid  (single-YHA only)
+  //   3. username: name === formatName(yha.name)                  (any case)
   const usCandidates = await findUserSettings(couch, args.medicDb, areaId);
   let usBefore = null;
   let usAfter = null;
@@ -424,49 +466,71 @@ async function planForYha(couch, args, yha, siblingPolicy, knownSiblingCount, lo
   let userSettingsId = null;
 
   const expectedCorrupt = (yha.meta && yha.meta.created_by_person_uuid) || null;
-  const matched = usCandidates.filter(d =>
-    d.contact_id === yha._id || (expectedCorrupt && d.contact_id === expectedCorrupt)
-  );
+  const computedUsername = formatName(yha.name);
 
-  if (usCandidates.length === 0) {
-    log('warn', { area_id: areaId, yha_id: yha._id, msg: 'no user-settings found for facility_id' });
-  } else if (matched.length === 0) {
-    log('warn', {
-      area_id: areaId,
+  const ruleExact = usCandidates.filter(d => d.contact_id === yha._id);
+  const ruleCorrupt = (siblingCount === 1 && expectedCorrupt)
+    ? usCandidates.filter(d => d.contact_id === expectedCorrupt)
+    : [];
+  const ruleUsername = computedUsername
+    ? usCandidates.filter(d => d.name === computedUsername)
+    : [];
+
+  const seen = new Set();
+  const matched = [];
+  for (const d of [...ruleExact, ...ruleCorrupt, ...ruleUsername]) {
+    if (seen.has(d._id)) continue;
+    seen.add(d._id);
+    matched.push(d);
+  }
+
+  if (matched.length !== 1) {
+    const reason = matched.length === 0
+      ? (usCandidates.length === 0
+        ? 'no user-settings found for facility_id'
+        : 'no user-settings matched by contact_id, creator uuid, or computed username (likely renamed)')
+      : `multiple user-settings (${matched.length}) match this YHA — manual review required`;
+    const entry = {
       yha_id: yha._id,
-      msg: `${usCandidates.length} user-settings at area but none match this YHA (by contact_id or creator uuid)`,
-      candidate_ids: usCandidates.map(d => d._id),
-    });
-  } else if (matched.length > 1) {
-    log('warn', {
-      area_id: areaId,
-      yha_id: yha._id,
-      msg: `multiple user-settings (${matched.length}) match this YHA — manual review required`,
-      ids: matched.map(d => d._id),
-    });
+      yha_name: yha.name || null,
+      computed_username: computedUsername || null,
+      yha_area_id: areaId,
+      siblings_at_area: siblingCount,
+      user_settings_candidates: usCandidates.map(d => ({
+        _id: d._id,
+        name: d.name || null,
+        contact_id: d.contact_id || null,
+      })),
+      matched_ids: matched.map(d => d._id),
+      reason,
+      detected_at: nowIso(),
+    };
+    upsertManualFollowup(args.cacheDir, entry);
+    log('manual-followup', { yha_id: yha._id, area_id: areaId, reason });
+    return { outcome: 'manual-followup', yha_id: yha._id };
+  }
+
+  usBefore = matched[0];
+  userSettingsId = usBefore._id;
+  if (usBefore.contact_id !== yha._id) {
+    usAfter = JSON.parse(JSON.stringify(usBefore));
+    usAfter.contact_id = yha._id;
+    fieldsChanged.push('user-settings.contact_id');
+  }
+
+  const userDoc = await couch.tryGet(args.usersDb, userSettingsId);
+  if (!userDoc) {
+    log('warn', { area_id: areaId, yha_id: yha._id, user_id: userSettingsId, msg: 'user doc missing in _users' });
   } else {
-    usBefore = matched[0];
-    userSettingsId = usBefore._id;
-    if (usBefore.contact_id !== yha._id) {
-      usAfter = JSON.parse(JSON.stringify(usBefore));
-      usAfter.contact_id = yha._id;
-      fieldsChanged.push('user-settings.contact_id');
+    const fids = Array.isArray(userDoc.facility_id) ? userDoc.facility_id : [];
+    if (!fids.includes(areaId)) {
+      log('warn', { area_id: areaId, yha_id: yha._id, user_id: userSettingsId, msg: 'user.facility_id does not contain areaId' });
     }
-
-    const userDoc = await couch.tryGet(args.usersDb, userSettingsId);
-    if (!userDoc) {
-      log('warn', { area_id: areaId, yha_id: yha._id, user_id: userSettingsId, msg: 'user doc missing in _users' });
-    } else {
-      const fids = Array.isArray(userDoc.facility_id) ? userDoc.facility_id : [];
-      if (!fids.includes(areaId)) {
-        log('warn', { area_id: areaId, yha_id: yha._id, user_id: userSettingsId, msg: 'user.facility_id does not contain areaId' });
-      }
-      userBefore = userDoc;
-      if (userDoc.contact_id !== yha._id) {
-        userAfter = JSON.parse(JSON.stringify(userDoc));
-        userAfter.contact_id = yha._id;
-        fieldsChanged.push('user.contact_id');
-      }
+    userBefore = userDoc;
+    if (userDoc.contact_id !== yha._id) {
+      userAfter = JSON.parse(JSON.stringify(userDoc));
+      userAfter.contact_id = yha._id;
+      fieldsChanged.push('user.contact_id');
     }
   }
 
@@ -679,19 +743,19 @@ async function runDryRun(couch, args, logger) {
     cached: 0,
     already_correct: 0,
     skipped: 0,
-    multi_yha_skipped: 0,
+    manual_followup: 0,
     cache_exists: 0,
     errors: 0,
   };
 
-  const handle = async (yha, siblingPolicy, knownSiblingCount) => {
+  const handle = async (yha, knownSiblingCount) => {
     summary.scanned++;
     try {
-      const r = await planForYha(couch, args, yha, siblingPolicy, knownSiblingCount, logger.log);
+      const r = await planForYha(couch, args, yha, knownSiblingCount, logger.log);
       if (r.outcome === 'cached') { summary.cached++; summary.needs_fix++; }
       else if (r.outcome === 'already-correct') summary.already_correct++;
       else if (r.outcome === 'skipped') summary.skipped++;
-      else if (r.outcome === 'multi-yha-skip') summary.multi_yha_skipped++;
+      else if (r.outcome === 'manual-followup') summary.manual_followup++;
       else if (r.outcome === 'cache-exists') { summary.cache_exists++; summary.needs_fix++; }
     } catch (err) {
       summary.errors++;
@@ -708,13 +772,14 @@ async function runDryRun(couch, args, logger) {
       logger.log('error', { yha_id: args.yha, msg: `expected contact_type=yha, got ${yha.contact_type}` });
       summary.errors++;
     } else {
-      // single-yha mode: warn on siblings, proceed regardless
-      await handle(yha, 'warn', undefined);
+      // single-yha mode: planForYha looks up siblings itself
+      await handle(yha, undefined);
     }
     return summary;
   }
 
-  // bulk mode: collect all YHAs, group by parent area, skip groups with >1
+  // bulk mode: collect all YHAs, group by parent area so planForYha can be
+  // told the sibling count without re-querying per YHA.
   const all = [];
   for await (const yha of iterateAllYhas(couch, args.medicDb, args.pageSize)) {
     all.push(yha);
@@ -736,23 +801,10 @@ async function runDryRun(couch, args, logger) {
     logger.log('skipped', { yha_id: yha._id, reason: 'yha has no parent._id' });
   }
 
-  for (const [aid, group] of byArea) {
-    if (group.length > 1) {
-      // skip every YHA in this group, single multi-yha-skip log per yha
-      for (const yha of group) {
-        summary.scanned++;
-        summary.multi_yha_skipped++;
-        logger.log('multi-yha-skip', {
-          area_id: aid,
-          yha_id: yha._id,
-          siblings: group.length,
-          yha_ids: group.map(d => d._id),
-          hint: `re-run with --yha ${yha._id} to handle this one explicitly`,
-        });
-      }
-      continue;
+  for (const [, group] of byArea) {
+    for (const yha of group) {
+      await handle(yha, group.length);
     }
-    await handle(group[0], 'skip', 1);
   }
 
   return summary;
